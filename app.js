@@ -5,6 +5,8 @@
 const CFG = window.FOCO_CONFIG;
 const TZ = CFG.timeZone || 'America/Sao_Paulo';
 const SCOPE = 'https://www.googleapis.com/auth/calendar.events';
+// Só os arquivos que o próprio Foco cria no Drive (a planilha de clientes). Não dá acesso a mais nada do Drive.
+const SCOPE_PLAN = 'https://www.googleapis.com/auth/drive.file';
 
 /* ================= utilidades ================= */
 const $ = s => document.querySelector(s);
@@ -180,7 +182,7 @@ function reconstruirShares(){
       novos.push(Object.assign({}, cli, {id: 'sh' + x.sid.replace(':', '_'), _recebido: true, _share: x.sid, _soLeitura: !!x.soLeitura, _dono: x.dono, corretorId: 'sh-' + x.sid, corretorNome: cli.corretorNome || '', produtoId: p ? p.id : '', calEventId: calMeu}));
     }
   });
-  recebidos = novos; recebidosMap = mapa;
+  recebidos = novos; recebidosMap = mapa; agendarPlanilha();
   loadPeople([...new Set(todos.flatMap(x => x.membros || []))]).then(() => { if (!$('#sheetWrap').classList.contains('open')) render(false); });
   if (mudouLocal) save('clientes');
 }
@@ -237,6 +239,7 @@ async function flush(){
     const batch = fdb.batch();
     ks.forEach(k => batch.set(fdb.doc(`users/${me.uid}/dados/${k}`), {v: S[k], at: Date.now()}));
     await batch.commit(); setSync('ok'); agendarFila();
+    if (ks.some(k => ['clientes','produtos','corretores'].includes(k))) agendarPlanilha();
   } catch(e) {
     ks.forEach(k => pending.add(k));
     if (syncState !== 'err') toast('Não deu para salvar na nuvem agora. Seus dados continuam no aparelho e o app tenta de novo sozinho.', true);
@@ -303,31 +306,35 @@ async function loadDirectory(){
 /* ================= Google Agenda ================= */
 // Token da Google Agenda guardado no aparelho para não desconectar ao recarregar o app.
 // A Google faz cada token valer 1 hora; quando vence, o app renova sozinho no primeiro toque (ver renovarAgenda).
-let tok = null, tokExp = 0;
+let tok = null, tokExp = 0, tokScp = '';
 try { sessionStorage.removeItem('foco-gtok'); } catch(e) {}   // versões antigas usavam sessionStorage
-try { const t = JSON.parse(localStorage.getItem('foco-gtok') || 'null'); if (t && t.exp > Date.now()) { tok = t.v; tokExp = t.exp; } } catch(e) {}
-function setTok(v, secs){
-  tok = v; tokExp = Date.now() + ((secs||3600) - 120) * 1000;
-  try { localStorage.setItem('foco-gtok', JSON.stringify({v, exp: tokExp})); localStorage.setItem('foco-agenda', '1'); } catch(e) {}
+try { const t = JSON.parse(localStorage.getItem('foco-gtok') || 'null'); if (t && t.exp > Date.now()) { tok = t.v; tokExp = t.exp; tokScp = typeof t.s === 'string' ? t.s : ''; } } catch(e) {}
+function setTok(v, secs, scp){
+  tok = v; tokExp = Date.now() + ((secs||3600) - 120) * 1000; tokScp = typeof scp === 'string' ? scp : '';
+  try { localStorage.setItem('foco-gtok', JSON.stringify({v, exp: tokExp, s: tokScp})); localStorage.setItem('foco-agenda', '1'); } catch(e) {}
+  if (temTokPlan()) agendarPlanilha();
 }
 // Se a agenda já foi conectada antes e o token venceu, renova no primeiro toque do usuário
 // (o navegador só deixa abrir a janelinha da Google dentro de um toque; como a permissão já foi dada, ela abre e fecha sozinha).
 let renovando = false;
 function renovarAgenda(){
   let conectada = false; try { conectada = localStorage.getItem('foco-agenda') === '1'; } catch(e) {}
-  if (!me || !conectada || hasTok() || renovando || !window.google || !google.accounts || !google.accounts.oauth2) return;
+  if (!me || !conectada || (hasTok() && (!planilhaLigada() || temTokPlan())) || renovando || !window.google || !google.accounts || !google.accounts.oauth2) return;
   renovando = true; requestTok().catch(() => {}).finally(() => { renovando = false; });
 }
 addEventListener('pointerdown', renovarAgenda, true);
 const hasTok = () => !!tok && Date.now() < tokExp;
+const temTokPlan = () => hasTok() && tokScp.split(' ').includes(SCOPE_PLAN);
+const planilhaLigada = () => !!(S.prefs && typeof S.prefs.planilhaId === 'string' && /^[A-Za-z0-9_-]{20,100}$/.test(S.prefs.planilhaId));
 let tokPendente = null;   // pedidos ao mesmo tempo usam a mesma janela da Google
-function requestTok(){
+function requestTok(comPlanilha){
   if (tokPendente) return tokPendente;
+  const escopo = SCOPE + ((comPlanilha || planilhaLigada()) ? ' ' + SCOPE_PLAN : '');
   return tokPendente = new Promise((res, rej) => {
     if (!window.google || !google.accounts || !google.accounts.oauth2) return rej(new Error('Google ainda carregando, tente de novo.'));
     const c = google.accounts.oauth2.initTokenClient({
-      client_id: CFG.googleClientId, scope: SCOPE, hint: me && me.email,
-      callback: r => { if (r.error) rej(new Error(r.error_description || r.error)); else { setTok(r.access_token, +r.expires_in); res(tok); } },
+      client_id: CFG.googleClientId, scope: escopo, hint: me && me.email,
+      callback: r => { if (r.error) rej(new Error(r.error_description || r.error)); else { setTok(r.access_token, +r.expires_in, r.scope); res(tok); } },
       error_callback: e => rej(new Error(e.type === 'popup_closed' ? 'Janela fechada antes de liberar a agenda.' : 'Não deu para conectar a agenda.'))
     });
     c.requestAccessToken({prompt: ''});
@@ -343,6 +350,97 @@ async function cal(path, opts={}, retry=true){
   if (!r.ok) { let m = 'Erro ' + r.status; try { m = (await r.json()).error.message || m; } catch(e) {} throw new Error(m); }
   return r.status === 204 ? null : r.json();
 }
+/* ================= Planilha Google dos clientes =================
+   Quem liga em Ajustes ganha uma planilha só sua no Google Drive ("Foco · Clientes"), que o Foco
+   reescreve sozinho a cada mudança nos clientes. Serve para outras ferramentas (como o resumo diário)
+   lerem os clientes sem entrar no Foco. A planilha é privada: fica no Drive da pessoa, sem link aberto. */
+const PLAN_CAB = ['Cliente','Telefone','Empreendimento','Corretor','Gerente','Etapa','Temperatura','Próximo retorno','Renda (das anotações)','Valor','Unidade','Último contato','Última movimentação','Venda em','Cadastrado em','Origem','Anotações'];
+let planTimer = null, planPendente = false, planFila = Promise.resolve(), planUltimoHash = '';
+function planInfo(){ try { return JSON.parse(localStorage.getItem('foco-planilha') || '{}') || {}; } catch(e) { return {}; } }
+function planInfoSet(o){ try { localStorage.setItem('foco-planilha', JSON.stringify(Object.assign(planInfo(), o))); } catch(e) {} }
+function fmtPlanData(v){
+  if (typeof v !== 'string' || !v) return '';
+  if (/Z$|[+-]\d{2}:\d{2}$/.test(v)) {   // horário com fuso (histórico do funil): mostra no horário de São Paulo
+    const d = new Date(v); if (isNaN(d)) return '';
+    return new Intl.DateTimeFormat('pt-BR', {timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit'}).format(d).replace(',', '');
+  }
+  const m = v.match(/^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?/); if (!m) return '';
+  return `${m[3]}/${m[2]}/${m[1]}${m[4] ? ` ${m[4]}:${m[5]}` : ''}`;
+}
+function planLinhas(){
+  const ordem = c => { const i = ETAPAS.indexOf(c.etapa); return i < 0 ? 99 : (c.etapa === 'Perdido' ? 98 : c.etapa === 'Venda' ? 97 : i); };
+  const cs = CLI().slice().sort((a, b) => ordem(a) - ordem(b) || String(a.nome || '').localeCompare(String(b.nome || '')));
+  return cs.map(c => {
+    const notas = typeof c.notas === 'string' ? c.notas : '';
+    const renda = (notas.split(/\r?\n/).find(l => /renda/i.test(l)) || '').trim().slice(0, 200);
+    const hist = Array.isArray(c.historico) ? c.historico : [], cont = Array.isArray(c.contatos) ? c.contatos : [];
+    const datas = [c.criado, hist.length ? hist[hist.length - 1].em : '', cont.length ? cont[cont.length - 1] : ''].filter(x => typeof x === 'string' && x);
+    const ultMov = datas.sort((x, y) => new Date(x) - new Date(y)).pop() || '';
+    const valor = +c.valor || 0;
+    return [
+      c.nome || '', c.fone || '', c._recebido ? (c.produtoNome || P(c.produtoId).nome) : P(c.produtoId).nome,
+      c._recebido ? (c.corretorNome || 'Parceiro') : B(c.corretorId || 'eu').nome, c.gerente || '',
+      c.etapa || '', c.temp || '', fmtPlanData(c.lembrete), renda, valor ? valor.toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'}) : '',
+      c.unidade || '', fmtPlanData(cont.length ? cont[cont.length - 1] : ''), fmtPlanData(ultMov), fmtPlanData(c.vendaEm), fmtPlanData(c.criado),
+      c._recebido ? 'Compartilhado comigo' : 'Meu', notas
+    ].map(x => String(x == null ? '' : x).slice(0, 5000));
+  });
+}
+async function sheetsApi(path, opts={}, retry=true){
+  if (!temTokPlan()) throw new Error('sem-token');
+  const r = await fetch('https://sheets.googleapis.com/v4/spreadsheets' + path, {
+    ...opts, headers: {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json', ...(opts.headers||{})}
+  });
+  if (r.status === 401 && retry) { tok = null; throw new Error('sem-token'); }
+  if (!r.ok) { let m = 'Erro ' + r.status; try { m = (await r.json()).error.message || m; } catch(e) {} const e = new Error(m); e.status = r.status; throw e; }
+  return r.json();
+}
+// Pede para copiar daqui a pouco (várias mudanças seguidas viram uma cópia só).
+function agendarPlanilha(){
+  if (!me || !planilhaLigada()) return;
+  if (!temTokPlan()) { planPendente = true; return; }   // copia quando o Google renovar a permissão (no próximo toque)
+  clearTimeout(planTimer); planTimer = setTimeout(() => { copiarPlanilha(false).catch(() => {}); }, 4000);
+}
+function copiarPlanilha(forcar){
+  return planFila = planFila.catch(() => {}).then(async () => {
+    if (!me || !planilhaLigada() || naoCarregado.has('clientes')) return;
+    if (!temTokPlan()) { planPendente = true; return; }
+    planPendente = false;
+    const id = S.prefs.planilhaId, linhas = planLinhas();
+    const hash = JSON.stringify(linhas);
+    if (!forcar && hash === planUltimoHash) return;
+    const agora = new Date();
+    const quando = new Intl.DateTimeFormat('pt-BR', {timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit'}).format(agora).replace(',', '');
+    try {
+      // escreve primeiro e só depois limpa as linhas que sobraram: a planilha nunca fica vazia no meio da cópia
+      await sheetsApi(`/${id}/values:batchUpdate`, {method: 'POST', body: JSON.stringify({valueInputOption: 'RAW', data: [
+        {range: "'Clientes'!A1", values: [PLAN_CAB, ...linhas]},
+        {range: "'Sincronização'!A1", values: [['Última cópia', quando], ['Última cópia (ISO)', agora.toISOString()], ['Clientes na planilha', String(linhas.length)], ['Conta', me.email || ''], ['Origem', 'App Foco (copiado sozinho a cada mudança)']]}
+      ]})});
+      await sheetsApi(`/${id}/values:batchClear`, {method: 'POST', body: JSON.stringify({ranges: [`'Clientes'!A${linhas.length + 2}:Z`]})});
+      planUltimoHash = hash; planInfoSet({ultima: agora.toISOString(), erro: ''});
+    } catch(e) {
+      if (e.message === 'sem-token') { planPendente = true; return; }
+      planInfoSet({erro: e.status === 404 ? 'A planilha não foi encontrada (foi apagada?). Conecte de novo em Ajustes.' : e.message});
+      throw e;
+    }
+  });
+}
+async function conectarPlanilha(){
+  await requestTok(true);
+  if (!temTokPlan()) throw new Error('Para copiar os clientes, marque a permissão do Google Drive na janela da Google.');
+  if (!planilhaLigada()) {
+    const r = await sheetsApi('', {method: 'POST', body: JSON.stringify({
+      properties: {title: 'Foco · Clientes', locale: 'pt_BR', timeZone: TZ},
+      sheets: [{properties: {title: 'Clientes', gridProperties: {frozenRowCount: 1}}}, {properties: {title: 'Sincronização'}}]
+    })});
+    if (!r || typeof r.spreadsheetId !== 'string') throw new Error('A Google não devolveu a planilha criada.');
+    S.prefs = Object.assign({}, S.prefs, {planilhaId: r.spreadsheetId}); save('prefs');
+  }
+  planUltimoHash = '';
+  await copiarPlanilha(true);
+}
+
 async function loadGoogleDay(day){
   if (!hasTok() || gcache[day] === 'loading') return;
   gcache[day] = 'loading';
@@ -1698,6 +1796,12 @@ function sheetAjustes(){
     </div>
     <div class="field"><label>Frases do dia falam com você no</label>${seg('genero', [['m','Masculino'],['f','Feminino']], generoAtual() || '')}</div>
     <div class="card" style="box-shadow:none"><div class="sec-row"><div><b>Google Agenda</b><div class="small muted">${hasTok() ? 'Conectada nesta sessão' : 'Desconectada'}</div></div>${hasTok() ? '<span class="pill ok">Ativa</span>' : '<button class="mini" data-act="conectarAgenda">Conectar</button>'}</div></div>
+    ${(() => { const inf = planInfo(), lig = planilhaLigada();
+      const st = !lig ? 'Copia seus clientes para uma planilha só sua no Google Drive, atualizada sozinha a cada mudança.'
+        : inf.erro ? 'Último erro: ' + inf.erro
+        : inf.ultima ? 'Última cópia: ' + fmtPlanData(inf.ultima) + (planPendente ? ' · aguardando permissão da Google' : '')
+        : 'Conectada. A primeira cópia sai na próxima mudança.';
+      return `<div class="card" style="box-shadow:none;display:grid;gap:10px"><div class="sec-row"><div><b>Planilha de clientes</b><div class="small muted">${esc(st)}</div></div>${lig ? '<span class="pill ok">Ativa</span>' : '<button class="mini" data-act="conectarPlanilha">Conectar</button>'}</div>${lig ? `<div style="display:flex;gap:8px;flex-wrap:wrap"><a class="mini" href="https://docs.google.com/spreadsheets/d/${esc(S.prefs.planilhaId)}/edit" target="_blank" rel="noopener">Abrir planilha</a><button type="button" class="mini" data-act="copiarPlanilha">Copiar agora</button></div>` : ''}</div>`; })()}
     <div class="card" style="box-shadow:none"><div class="sec-row"><h2 style="margin:0">Produtos</h2><button class="mini" data-act="novoProduto">Adicionar</button></div><p class="small muted" style="margin:6px 0 0">${S.produtos.length} empreendimentos. Os da sua coordenação aparecem primeiro nas listas.</p><input class="inp" id="prodBusca" placeholder="Buscar empreendimento" style="margin-top:10px" autocomplete="off"><div class="list" id="prodLista" style="margin-top:8px">${[...S.produtos].sort((a, b) => (b.coord ? 1 : 0) - (a.coord ? 1 : 0) || a.nome.localeCompare(b.nome)).map(p => `<button class="row rowbtn" data-act="editProduto" data-id="${p.id}" data-busca="${esc(normNome(p.nome + (p.inc || '')))}"><i class="dot" style="background:${p.cor};width:12px;height:12px"></i><span class="grow"><span class="t" style="font-weight:500">${esc(p.nome)}</span><span class="s">${esc(p.inc || 'Sem incorporadora')}${p.coord ? ' · coordenação' : ''}</span></span><span class="small muted">${S.clientes.filter(c => c.produtoId === p.id).length || ''}</span>${ic('chev','s chev')}</button>`).join('')}</div></div>
     <div class="card" style="box-shadow:none"><div class="sec-row"><h2 style="margin:0">Corretores</h2><button class="mini" data-act="novoCorretor">Adicionar</button></div><div class="list" style="margin-top:8px">${S.corretores.map(c => `<button class="row rowbtn" data-act="editCorretor" data-id="${c.id}"><span class="avatar" style="width:28px;height:28px;font-size:11px">${esc(initials(c.nome))}</span><span class="grow t" style="font-weight:500">${esc(c.nome)}${c.id === 'eu' ? ' <span class="small muted">(você)</span>' : ''}</span><span class="small muted">${S.clientes.filter(x => x.corretorId === c.id).length}</span>${ic('chev','s chev')}</button>`).join('')}</div></div>
     ${souAdmin() ? `<div class="card" style="box-shadow:none;display:grid;gap:10px"><div><b>Quem pode entrar no Foco</b><div class="small muted">Só estes e-mails (e você) conseguem fazer login.</div></div>
@@ -2352,6 +2456,8 @@ const ACT = {
   pickCor: el => { $('#sCor').querySelectorAll('button').forEach(b => { b.classList.remove('on'); b.style.outline = 'none'; }); el.classList.add('on'); el.style.outline = '3px solid var(--fg)'; },
   dia: el => { ui.agendaDia = el.dataset.v; render(false); animateList(); },
   semana: el => { ui.agendaDia = addDays(ui.agendaDia, +el.dataset.v); render(true); },
+  conectarPlanilha: async () => { try { await conectarPlanilha(); toast('Planilha criada e clientes copiados'); sheetAjustes(); } catch(e) { toast(e.message === 'sem-token' ? 'A Google não liberou o acesso. Tente de novo.' : e.message, true); } },
+  copiarPlanilha: async () => { try { if (!temTokPlan()) await requestTok(true); await copiarPlanilha(true); toast('Clientes copiados para a planilha'); sheetAjustes(); } catch(e) { toast(e.message === 'sem-token' ? 'A Google não liberou o acesso. Tente de novo.' : e.message, true); } },
   conectarAgenda: async () => { try { await requestTok(); Object.keys(gcache).forEach(k => delete gcache[k]); toast('Google Agenda conectada'); closeSheet(); render(false); } catch(e) { toast(e.message, true); } },
   recarregarDia: () => { delete gcache[ui.agendaDia]; render(false); },
   novoAtend: () => sheetAtend(null),
@@ -2503,7 +2609,7 @@ const ACT = {
     catch(e) { toast('Não deu para remover: ' + e.message, true); }
   },
   backup: async () => { const txt = JSON.stringify(S); try { await navigator.clipboard.writeText(txt); toast('Backup copiado'); } catch(e) { toast('Não deu para copiar', true); } },
-  sair: async () => { closeSheet(); if (unsubAt) unsubAt(); if (unsubSh) unsubSh(); try { localStorage.removeItem('foco-gtok'); localStorage.removeItem('foco-agenda'); } catch(e) {} tok = null; await auth.signOut(); }
+  sair: async () => { closeSheet(); if (unsubAt) unsubAt(); if (unsubSh) unsubSh(); try { localStorage.removeItem('foco-gtok'); localStorage.removeItem('foco-agenda'); localStorage.removeItem('foco-planilha'); } catch(e) {} tok = null; tokScp = ''; planUltimoHash = ''; planPendente = false; await auth.signOut(); }
 };
 function animateList(){ const l = document.querySelector('#view .card:last-child .list, #view .card:last-child .empty'); if (l && !RM.matches) l.animate([{opacity:0, transform:'translateY(8px)'}, {opacity:1, transform:'none'}], {duration: 380, easing: 'cubic-bezier(.22,.8,.24,1)'}); }
 function openAtend(id){ const a = find(atend, id); if (a) sheetAtend(a); }
@@ -2648,6 +2754,7 @@ async function onUser(u){
   }
   people[u.uid] = {nome: u.displayName, email: u.email, foto: u.photoURL};
   try { await loadUserData(); } catch(e) { toast('Não deu para carregar seus dados. Verifique a conexão.', true); }
+  agendarPlanilha();
   watchAtendimentos();
   watchCompartilhados();
   carregarEquipe();
