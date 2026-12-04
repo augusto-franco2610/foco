@@ -367,7 +367,7 @@ function fmtPlanData(v){
   const m = v.match(/^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?/); if (!m) return '';
   return `${m[3]}/${m[2]}/${m[1]}${m[4] ? ` ${m[4]}:${m[5]}` : ''}`;
 }
-function planLinhas(){
+function planLinhas(comId){
   const ordem = c => { const i = ETAPAS.indexOf(c.etapa); return i < 0 ? 99 : (c.etapa === 'Perdido' ? 98 : c.etapa === 'Venda' ? 97 : i); };
   const cs = CLI().slice().sort((a, b) => ordem(a) - ordem(b) || String(a.nome || '').localeCompare(String(b.nome || '')));
   return cs.map(c => {
@@ -383,7 +383,7 @@ function planLinhas(){
       c.etapa || '', c.temp || '', fmtPlanData(c.lembrete), renda, valor ? valor.toLocaleString('pt-BR', {style: 'currency', currency: 'BRL'}) : '',
       c.unidade || '', fmtPlanData(cont.length ? cont[cont.length - 1] : ''), fmtPlanData(ultMov), fmtPlanData(c.vendaEm), fmtPlanData(c.criado),
       c._recebido ? 'Compartilhado comigo' : 'Meu', notas
-    ].map(x => String(x == null ? '' : x).slice(0, 5000));
+    ].concat(comId ? [c.id || ''] : []).map(x => String(x == null ? '' : x).slice(0, 5000));
   });
 }
 async function sheetsApi(path, opts={}, retry=true){
@@ -401,23 +401,170 @@ function agendarPlanilha(){
   if (!temTokPlan()) { planPendente = true; return; }   // copia quando o Google renovar a permissão (no próximo toque)
   clearTimeout(planTimer); planTimer = setTimeout(() => { copiarPlanilha(false).catch(() => {}); }, 4000);
 }
+/* ---------- Leitura de volta: o que for mudado na planilha entra no Foco ----------
+   Só na conta do administrador (CFG.admin) e só nos clientes DELE: clientes compartilhados por outras
+   pessoas são ignorados, e nenhum outro usuário é tocado. Como distinguir uma mudança feita na planilha
+   de uma cópia vinda do app: a cada cópia o Foco grava as mesmas linhas numa aba escondida ("base").
+   Na próxima vez, o que estiver diferente entre a aba Clientes e a base foi mudado na planilha. */
+const PLAN_BASE = 'Base do Foco (não mexer)';
+const PLAN_COL_ID = 'ID (não mexer)';
+const PLAN_COMO_EDITAR = 'Mude a célula na aba Clientes e o Foco aplica quando estiver aberto. Cliente novo: linha nova com o nome e a coluna ID vazia. Não mexa na coluna ID nem na aba escondida. Apagar uma linha não apaga o cliente (a linha volta). Renda, Última movimentação, Cadastrado em e Origem são calculadas e não são lidas. Clientes "Compartilhado comigo" só mudam no Foco. Datas: dd/mm/aaaa ou dd/mm/aaaa hh:mm.';
+const leituraLigada = () => planilhaLigada() && souAdmin() && !(S.prefs && S.prefs.planilhaLer === false);
+let planBaseOk = '', planUltimaLeitura = null;
+const colLetra = n => { let t = ''; for (; n > 0; n = Math.floor((n - 1) / 26)) t = String.fromCharCode(65 + (n - 1) % 26) + t; return t; };
+const fmtAgora = d => new Intl.DateTimeFormat('pt-BR', {timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit'}).format(d).replace(',', '');
+async function garantirBase(id){
+  if (planBaseOk === id) return;
+  const r = await sheetsApi(`/${id}?fields=${encodeURIComponent('sheets.properties.title')}`);
+  if (!((r && r.sheets) || []).some(x => x.properties && x.properties.title === PLAN_BASE))
+    await sheetsApi(`/${id}:batchUpdate`, {method: 'POST', body: JSON.stringify({requests: [{addSheet: {properties: {title: PLAN_BASE, hidden: true}}}]})});
+  planBaseOk = id;
+}
+// "04/12/2026", "4/12/26 14:30", "2026-12-04", "2026-12-04T14:30" → {d: 'AAAA-MM-DD', h: 'HH:MM' ou ''}; inválida → null
+function lerDataPlan(v){
+  v = String(v || '').trim(); let y, m, d, h = '', mi = '';
+  let x = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})(?:,?\s+(\d{1,2}):(\d{2})(?::\d{2})?)?$/);
+  if (x) { d = +x[1]; m = +x[2]; y = +x[3] < 100 ? 2000 + +x[3] : +x[3]; h = x[4]; mi = x[5]; }
+  else if ((x = v.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::\d{2})?)?$/))) { y = +x[1]; m = +x[2]; d = +x[3]; h = x[4]; mi = x[5]; }
+  else return null;
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d || y < 2000 || y > 2100) return null;
+  if (h !== undefined && h !== '' && (+h > 23 || +mi > 59)) return null;
+  return {d: `${y}-${pad(m)}-${pad(d)}`, h: h ? `${pad(+h)}:${mi}` : ''};
+}
+// Aplica uma célula mudada no cliente. Devolve '' se aplicou, ou o motivo de ter ignorado.
+function aplicarCelula(c, k, v, novo){
+  switch (k) {
+    case 0: if (!v) return 'o nome não pode ficar vazio'; c.nome = txt(v, 120); return '';
+    case 1: c.fone = txt(v, 40).replace(/[^\d+()\- ]/g, ''); return '';
+    case 2: { if (!v) { c.produtoId = ''; return ''; }
+      const p = S.produtos.find(z => normNome(z.nome) === normNome(v));
+      if (!p) return `empreendimento "${v.slice(0, 60)}" não está cadastrado no Foco`; c.produtoId = p.id; return ''; }
+    case 3: { if (!v) { c.corretorId = 'eu'; return ''; }
+      let b = S.corretores.find(z => normNome(z.nome) === normNome(v));
+      if (!b) { const pn = normNome(v.split(/\s+/)[0]), xs = S.corretores.filter(z => normNome(String(z.nome).split(/\s+/)[0]) === pn); if (xs.length === 1) b = xs[0]; }
+      if (!b) { b = {id: uid(), nome: txt(v, 80)}; S.corretores.push(b); save('corretores'); }
+      c.corretorId = b.id; return ''; }
+    case 4: if (v) c.gerente = txt(v, 80); else delete c.gerente; return '';
+    case 5: { const e = ETAPAS.find(z => normNome(z) === normNome(v)) || (normNome(v) === 'visita' ? 'Visita agendada' : '');
+      if (!e) return `etapa "${v.slice(0, 40)}" não existe (use: ${ETAPAS.join(', ')})`;
+      if (novo) { c.etapa = e; marcarVenda(c); } else mudarEtapa(c, e); return ''; }
+    case 6: { if (!v) { c.temp = ''; return ''; } const t = TEMPS.find(z => normNome(z) === normNome(v));
+      if (!t) return `temperatura "${v.slice(0, 30)}" não existe (use Quente, Morno ou Frio)`; c.temp = t; return ''; }
+    case 7: { if (!v) { c.lembrete = ''; return ''; } const d = lerDataPlan(v); if (!d) return `data de retorno "${v.slice(0, 30)}" não foi entendida`;
+      c.lembrete = d.d + 'T' + (d.h || '23:59'); return ''; }
+    case 9: { if (!v) { c.valor = 0; return ''; } const n = parseBRL(v); if (!n) return `valor "${v.slice(0, 30)}" não foi entendido`; c.valor = n; return ''; }
+    case 10: if (v) c.unidade = txt(v, 80); else delete c.unidade; return '';
+    case 11: { if (!v) return 'último contato não se apaga pela planilha'; const d = lerDataPlan(v); if (!d) return `data de contato "${v.slice(0, 30)}" não foi entendida`;
+      (c.contatos = c.contatos || []).push(d.d + 'T' + (d.h || localDT(new Date()).slice(11, 16))); return ''; }
+    case 13: { if (!v) { if (c.etapa !== 'Venda') delete c.vendaEm; return ''; } const d = lerDataPlan(v); if (!d) return `data da venda "${v.slice(0, 30)}" não foi entendida`;
+      c.vendaEm = d.d; return ''; }
+    case 16: c.notas = String(v).slice(0, 5000); return '';
+    default: return `a coluna "${PLAN_CAB[k]}" é calculada pelo Foco e não é lida`;
+  }
+}
+async function lerDaPlanilha(id){
+  if (['clientes', 'produtos', 'corretores'].some(k => naoCarregado.has(k))) return null;
+  const W = PLAN_CAB.length + 1, fim = colLetra(W);
+  const rg = [`'Clientes'!A1:${fim}`, `'${PLAN_BASE}'!A1:${fim}`].map(x => 'ranges=' + encodeURIComponent(x)).join('&');
+  const r = await sheetsApi(`/${id}/values:batchGet?${rg}&valueRenderOption=FORMATTED_VALUE`);
+  const vr = (r && r.valueRanges) || [];
+  const norm = row => { const a = Array.isArray(row) ? row.slice(0, W).map(x => String(x == null ? '' : x).trim()) : []; while (a.length < W) a.push(''); return a; };
+  const plan = ((vr[0] && vr[0].values) || []).map(norm), base = ((vr[1] && vr[1].values) || []).map(norm);
+  const cab = PLAN_CAB.concat([PLAN_COL_ID]).join('\u0001');
+  // Base ainda não existe (primeira cópia depois de ligar) ou cabeçalho mexido: não aplica nada, a cópia arruma.
+  if (!base.length || base[0].join('\u0001') !== cab) return {diferente: true};
+  if (!plan.length || plan[0].join('\u0001') !== cab) { planUltimaLeitura = {quando: fmtAgora(new Date()), aplicadas: 0, ignoradas: ['o cabeçalho da aba Clientes foi mudado; nada foi lido e a aba foi refeita']}; return {diferente: true}; }
+  const baseMap = new Map(); base.slice(1).forEach(b => { if (b[W - 1]) baseMap.set(b[W - 1], b); });
+  const ign = [], mudados = new Set(), novos = [], idsNovos = [], vistos = new Set();
+  let diferente = plan.length !== base.length, aplicadas = 0;
+  const quem = (i, row) => `linha ${i + 1}${row[0] ? ' (' + row[0].slice(0, 40) + ')' : ''}`;
+  plan.slice(1).forEach((row, j) => {
+    const i = j + 1, cid = row[W - 1];
+    if (!cid) {
+      if (!row.slice(0, W - 1).some(Boolean)) return;
+      diferente = true;
+      if (!row[0]) { ign.push(`${quem(i, row)}: linha nova sem nome`); return; }
+      novos.push({i, row}); return;
+    }
+    if (vistos.has(cid)) { diferente = true; ign.push(`${quem(i, row)}: ID repetido (linha copiada?)`); return; }
+    vistos.add(cid);
+    const b = baseMap.get(cid);
+    if (!b) { diferente = true; ign.push(`${quem(i, row)}: ID desconhecido`); return; }
+    const ks = []; for (let k = 0; k < W - 1; k++) if (row[k] !== b[k]) ks.push(k);
+    if (!ks.length) return;
+    diferente = true;
+    const c = S.clientes.find(x => x.id === cid);
+    if (!c) { ign.push(`${quem(i, row)}: ${findCli(cid) ? 'cliente compartilhado com você; mude no Foco' : 'esse cliente não existe mais no Foco'}`); return; }
+    ks.forEach(k => { const m = aplicarCelula(c, k, row[k], false); if (m) ign.push(`${quem(i, row)}: ${m}`); else { aplicadas++; mudados.add(c); } });
+  });
+  baseMap.forEach((b, cid) => { if (!vistos.has(cid)) { diferente = true; ign.push(`${b[0] || 'cliente'}: a linha foi apagada na planilha; o cliente continua no Foco`); } });
+  // Clientes novos: primeiro grava o ID na linha, para nunca criar o mesmo cliente duas vezes
+  novos.forEach(({i, row}) => {
+    const c = {id: uid(), criado: new Date().toISOString(), contatos: [], nome: '', fone: '', produtoId: '', corretorId: 'eu', etapa: 'Novo lead', temp: '', lembrete: today() + 'T23:59', notas: ''};
+    for (let k = 0; k < W - 1; k++) if (row[k] && ![8, 12, 14, 15].includes(k)) { const m = aplicarCelula(c, k, row[k], true); if (m) ign.push(`${quem(i, row)}: ${m}`); }
+    if (!c.nome) return;
+    idsNovos.push({i, c});
+  });
+  if (idsNovos.length) {
+    await sheetsApi(`/${id}/values:batchUpdate`, {method: 'POST', body: JSON.stringify({valueInputOption: 'RAW', data: idsNovos.map(({i, c}) => ({range: `'Clientes'!${fim}${i + 1}`, values: [[c.id]]}))})});
+    idsNovos.forEach(({c}) => { S.clientes.push(c); mudados.add(c); aplicadas++; });
+  }
+  if (aplicadas || ign.length) planUltimaLeitura = {quando: fmtAgora(new Date()), aplicadas, ignoradas: ign.slice(0, 40)};
+  if (mudados.size) {
+    // Lembrete na Google Agenda acompanha a mudança, como quando o cliente é editado no app
+    for (const c of mudados) {
+      const novo = idsNovos.some(x => x.c === c);
+      if (hasTok() && (c.calEventId || (novo && lembreteAuto()))) { try { await syncClienteCal(c, true); } catch(e) {} }
+    }
+    save('clientes'); mudados.forEach(c => { if (c.shareId) pushShare(c); });
+    planInfoSet({leitura: new Date().toISOString(), aplicadas});
+    if (!$('#sheetWrap').classList.contains('open')) render(false);
+    toast(aplicadas === 1 ? '1 alteração da planilha aplicada no Foco' : `${aplicadas} alterações da planilha aplicadas no Foco`);
+  }
+  return {diferente, aplicadas};
+}
+// Com o Foco aberto, confere a planilha de vez em quando e ao voltar para o app
+setInterval(() => { if (me && !document.hidden && leituraLigada()) agendarPlanilha(); }, 2 * 60 * 1000);
+document.addEventListener('visibilitychange', () => { if (me && !document.hidden && leituraLigada()) agendarPlanilha(); });
 function copiarPlanilha(forcar){
   return planFila = planFila.catch(() => {}).then(async () => {
     if (!me || !planilhaLigada() || naoCarregado.has('clientes')) return;
     if (!temTokPlan()) { planPendente = true; return; }
     planPendente = false;
-    const id = S.prefs.planilhaId, linhas = planLinhas();
-    const hash = JSON.stringify(linhas);
-    if (!forcar && hash === planUltimoHash) return;
-    const agora = new Date();
-    const quando = new Intl.DateTimeFormat('pt-BR', {timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit'}).format(agora).replace(',', '');
+    const id = S.prefs.planilhaId, ler = leituraLigada();
     try {
-      // escreve primeiro e só depois limpa as linhas que sobraram: a planilha nunca fica vazia no meio da cópia
-      await sheetsApi(`/${id}/values:batchUpdate`, {method: 'POST', body: JSON.stringify({valueInputOption: 'RAW', data: [
-        {range: "'Clientes'!A1", values: [PLAN_CAB, ...linhas]},
-        {range: "'Sincronização'!A1", values: [['Última cópia', quando], ['Última cópia (ISO)', agora.toISOString()], ['Clientes na planilha', String(linhas.length)], ['Conta', me.email || ''], ['Origem', 'App Foco (copiado sozinho a cada mudança)']]}
-      ]})});
-      await sheetsApi(`/${id}/values:batchClear`, {method: 'POST', body: JSON.stringify({ranges: [`'Clientes'!A${linhas.length + 2}:Z`]})});
+      // 1) Antes de reescrever, traz para o Foco o que foi mudado direto na planilha (só na conta do administrador).
+      //    Assim a cópia nunca apaga uma alteração feita lá.
+      if (ler) {
+        await garantirBase(id);
+        const r = await lerDaPlanilha(id);
+        if (r && r.diferente) forcar = true;
+      }
+      const linhas = planLinhas(ler);
+      const hash = JSON.stringify(linhas);
+      if (!forcar && hash === planUltimoHash) return;
+      const agora = new Date();
+      const quando = fmtAgora(agora);
+      const cab = ler ? PLAN_CAB.concat([PLAN_COL_ID]) : PLAN_CAB;
+      const sinc = [['Última cópia', quando], ['Última cópia (ISO)', agora.toISOString()], ['Clientes na planilha', String(linhas.length)], ['Conta', me.email || ''], ['Origem', 'App Foco (copiado sozinho a cada mudança)']];
+      if (ler) {
+        const ul = planUltimaLeitura || {};
+        sinc.push(['Leitura da planilha', 'Ligada: o Foco aplica nos clientes desta conta o que for mudado na aba Clientes'],
+          ['Última leitura com alterações', ul.quando || ''], ['Aplicadas nessa leitura', String(ul.aplicadas || 0)], ['Ignoradas nessa leitura', (ul.ignoradas || []).join(' | ').slice(0, 5000)],
+          ['Como editar', PLAN_COMO_EDITAR]);
+      }
+      const data = [
+        {range: "'Clientes'!A1", values: [cab, ...linhas]},
+        {range: "'Sincronização'!A1", values: sinc}
+      ];
+      if (ler) data.push({range: `'${PLAN_BASE}'!A1`, values: [cab, ...linhas]});
+      // escreve primeiro e só depois limpa o que sobrou: a planilha nunca fica vazia no meio da cópia
+      await sheetsApi(`/${id}/values:batchUpdate`, {method: 'POST', body: JSON.stringify({valueInputOption: 'RAW', data})});
+      const sobra = [`'Clientes'!A${linhas.length + 2}:Z`];
+      if (souAdmin()) sobra.push(`'Clientes'!${colLetra(cab.length + 1)}1:Z`, `'Sincronização'!A${sinc.length + 1}:Z`);   // ao desligar a leitura, some a coluna ID e as linhas extras
+      if (ler) sobra.push(`'${PLAN_BASE}'!A${linhas.length + 2}:Z`);
+      await sheetsApi(`/${id}/values:batchClear`, {method: 'POST', body: JSON.stringify({ranges: sobra})});
       planUltimoHash = hash; planInfoSet({ultima: agora.toISOString(), erro: ''});
     } catch(e) {
       if (e.message === 'sem-token') { planPendente = true; return; }
@@ -426,6 +573,7 @@ function copiarPlanilha(forcar){
     }
   });
 }
+
 async function conectarPlanilha(){
   await requestTok(true);
   if (!temTokPlan()) throw new Error('Para copiar os clientes, marque a permissão do Google Drive na janela da Google.');
@@ -1801,7 +1949,7 @@ function sheetAjustes(){
         : inf.erro ? 'Último erro: ' + inf.erro
         : inf.ultima ? 'Última cópia: ' + fmtPlanData(inf.ultima) + (planPendente ? ' · aguardando permissão da Google' : '')
         : 'Conectada. A primeira cópia sai na próxima mudança.';
-      return `<div class="card" style="box-shadow:none;display:grid;gap:10px"><div class="sec-row"><div><b>Planilha de clientes</b><div class="small muted">${esc(st)}</div></div>${lig ? '<span class="pill ok">Ativa</span>' : '<button class="mini" data-act="conectarPlanilha">Conectar</button>'}</div>${lig ? `<div style="display:flex;gap:8px;flex-wrap:wrap"><a class="mini" href="https://docs.google.com/spreadsheets/d/${esc(S.prefs.planilhaId)}/edit" target="_blank" rel="noopener">Abrir planilha</a><button type="button" class="mini" data-act="copiarPlanilha">Copiar agora</button></div>` : ''}</div>`; })()}
+      return `<div class="card" style="box-shadow:none;display:grid;gap:10px"><div class="sec-row"><div><b>Planilha de clientes</b><div class="small muted">${esc(st)}</div></div>${lig ? '<span class="pill ok">Ativa</span>' : '<button class="mini" data-act="conectarPlanilha">Conectar</button>'}</div>${lig ? `<div style="display:flex;gap:8px;flex-wrap:wrap"><a class="mini" href="https://docs.google.com/spreadsheets/d/${esc(S.prefs.planilhaId)}/edit" target="_blank" rel="noopener">Abrir planilha</a><button type="button" class="mini" data-act="copiarPlanilha">Copiar agora</button></div>` : ''}${lig && souAdmin() ? `<div class="switch"><div><b style="font-weight:500">Trazer de volta o que mudar na planilha</b><div class="small muted">${esc(leituraLigada() && inf.leitura ? 'Última alteração trazida: ' + fmtPlanData(inf.leitura) : 'Só nos seus clientes; não mexe em mais ninguém.')}</div></div><button type="button" class="sw${leituraLigada() ? ' on' : ''}" data-act="planilhaLer" role="switch" aria-checked="${leituraLigada()}"></button></div>` : ''}</div>`; })()}
     <div class="card" style="box-shadow:none"><div class="sec-row"><h2 style="margin:0">Produtos</h2><button class="mini" data-act="novoProduto">Adicionar</button></div><p class="small muted" style="margin:6px 0 0">${S.produtos.length} empreendimentos. Os da sua coordenação aparecem primeiro nas listas.</p><input class="inp" id="prodBusca" placeholder="Buscar empreendimento" style="margin-top:10px" autocomplete="off"><div class="list" id="prodLista" style="margin-top:8px">${[...S.produtos].sort((a, b) => (b.coord ? 1 : 0) - (a.coord ? 1 : 0) || a.nome.localeCompare(b.nome)).map(p => `<button class="row rowbtn" data-act="editProduto" data-id="${p.id}" data-busca="${esc(normNome(p.nome + (p.inc || '')))}"><i class="dot" style="background:${p.cor};width:12px;height:12px"></i><span class="grow"><span class="t" style="font-weight:500">${esc(p.nome)}</span><span class="s">${esc(p.inc || 'Sem incorporadora')}${p.coord ? ' · coordenação' : ''}</span></span><span class="small muted">${S.clientes.filter(c => c.produtoId === p.id).length || ''}</span>${ic('chev','s chev')}</button>`).join('')}</div></div>
     <div class="card" style="box-shadow:none"><div class="sec-row"><h2 style="margin:0">Corretores</h2><button class="mini" data-act="novoCorretor">Adicionar</button></div><div class="list" style="margin-top:8px">${S.corretores.map(c => `<button class="row rowbtn" data-act="editCorretor" data-id="${c.id}"><span class="avatar" style="width:28px;height:28px;font-size:11px">${esc(initials(c.nome))}</span><span class="grow t" style="font-weight:500">${esc(c.nome)}${c.id === 'eu' ? ' <span class="small muted">(você)</span>' : ''}</span><span class="small muted">${S.clientes.filter(x => x.corretorId === c.id).length}</span>${ic('chev','s chev')}</button>`).join('')}</div></div>
     ${souAdmin() ? `<div class="card" style="box-shadow:none;display:grid;gap:10px"><div><b>Quem pode entrar no Foco</b><div class="small muted">Só estes e-mails (e você) conseguem fazer login.</div></div>
@@ -2457,6 +2605,7 @@ const ACT = {
   dia: el => { ui.agendaDia = el.dataset.v; render(false); animateList(); },
   semana: el => { ui.agendaDia = addDays(ui.agendaDia, +el.dataset.v); render(true); },
   conectarPlanilha: async () => { try { await conectarPlanilha(); toast('Planilha criada e clientes copiados'); sheetAjustes(); } catch(e) { toast(e.message === 'sem-token' ? 'A Google não liberou o acesso. Tente de novo.' : e.message, true); } },
+  planilhaLer: el => { const on = !el.classList.contains('on'); el.classList.toggle('on', on); el.setAttribute('aria-checked', on); S.prefs = Object.assign({}, S.prefs, {planilhaLer: on}); save('prefs'); planUltimoHash = ''; agendarPlanilha(); toast(on ? 'O Foco vai trazer o que mudar na planilha' : 'O Foco não vai mais ler a planilha'); },
   copiarPlanilha: async () => { try { if (!temTokPlan()) await requestTok(true); await copiarPlanilha(true); toast('Clientes copiados para a planilha'); sheetAjustes(); } catch(e) { toast(e.message === 'sem-token' ? 'A Google não liberou o acesso. Tente de novo.' : e.message, true); } },
   conectarAgenda: async () => { try { await requestTok(); Object.keys(gcache).forEach(k => delete gcache[k]); toast('Google Agenda conectada'); closeSheet(); render(false); } catch(e) { toast(e.message, true); } },
   recarregarDia: () => { delete gcache[ui.agendaDia]; render(false); },
