@@ -25,6 +25,7 @@ function limparCliente(x){
   const o = {
     nome: txt(x.nome, 120), fone: txt(x.fone, 40).replace(/[^\d+()\- ]/g, ''),
     produtoId: txt(x.produtoId, 60), produtoNome: txt(x.produtoNome, 120), corretorNome: txt(x.corretorNome, 80), gerente: txt(x.gerente, 80),
+    parceria: x.parceria === undefined ? undefined : txt(x.parceria, 80), parceriaPct: +x.parceriaPct > 0 && +x.parceriaPct < 100 ? Math.round(+x.parceriaPct * 100) / 100 : undefined,
     etapa: ETAPAS.includes(etapa) ? etapa : 'Novo lead', temp: TEMPS.includes(x.temp) ? x.temp : '',
     lembrete: dataOk(x.lembrete), notas: txt(x.notas, 5000),
     valor: isFinite(valor) && valor >= 0 ? valor : 0,
@@ -145,7 +146,7 @@ const B = id => S.corretores.find(c => c.id === id) || (String(id).startsWith('s
 let recebidos = [], recebidosMap = {}, sharesMeus = {};
 const CLI = () => S.clientes.concat(recebidos);
 const findCli = id => CLI().find(c => c.id === id);
-const CAMPOS_CLI = ['nome','fone','produtoId','gerente','etapa','temp','lembrete','notas','valor','contatos','historico','vendaEm','unidade','criado'];
+const CAMPOS_CLI = ['nome','fone','produtoId','gerente','parceria','parceriaPct','etapa','temp','lembrete','notas','valor','contatos','historico','vendaEm','unidade','criado'];
 function snapCliente(c){ const o = {}; CAMPOS_CLI.forEach(k => { if (c[k] !== undefined) o[k] = c[k]; }); o.produtoNome = P(c.produtoId).nome; o.corretorNome = c._recebido ? (c.corretorNome || '') : B(c.corretorId).nome; return o; }
 async function pushShare(c){
   const sid = c._recebido ? c._share : c.shareId; if (!sid || !fdb || c._soLeitura) return;
@@ -1510,14 +1511,17 @@ function clientesEquipe(){
   return out;
 }
 const doMeuTime = x => !x.c.gerente || nomeEhMeu(x.c.gerente);   // cliente com outro gerente na ficha não entra
-const vendasEquipe = () => clientesEquipe().filter(x => x.c.etapa === 'Venda' && doMeuTime(x));
+const vendasEquipe = () => clientesEquipe().filter(x => x.c.etapa === 'Venda' && doMeuTime(x)).map(x => Object.assign({}, x, {c: Object.assign({}, x.c, {valor: (+x.c.valor || 0) * parteNossa(x.c)})}));
 const gerPrevista = () => clientesEquipe().filter(x => ATIVAS.includes(x.c.etapa) && doMeuTime(x)).reduce((a, x) => a + (+x.c.valor || 0), 0) * PCT_GER;
 function comPrevComGer(){ const cp = comissaoPrevista(CLI()), eq = equipe ? gerPrevista() : 0; cp.ger += eq; cp.total += eq; return cp; }
 const temGerencia = () => !!equipe || S.clientes.some(c => nomeEhMeu(c.gerente));
+// Venda dividida com outra imobiliária: a comissão (venda, coordenação e gerência) vale só sobre a nossa parte.
+const parteNossa = c => c && c.etapa === 'Venda' && c.parceria && +c.parceriaPct > 0 && +c.parceriaPct < 100 ? +c.parceriaPct / 100 : 1;
+const pctBR = n => String(n).replace('.', ',');
 function comissaoVenda(c){
-  const v = +c.valor || 0, p = P(c.produtoId), minha = !c._recebido && souEu(c.corretorId);
+  const v = (+c.valor || 0) * parteNossa(c), p = P(c.produtoId), minha = !c._recebido && souEu(c.corretorId);
   const venda = minha && p.comissao ? v * p.comissao / 100 * PCT_VENDA : 0, coord = p.coord ? v * PCT_COORD : 0, ger = nomeEhMeu(c.gerente) ? v * PCT_GER : 0;
-  return {venda, coord, ger, total: venda + coord + ger, minha, pct: p.comissao || 0, semPct: minha && !p.comissao, semValor: (minha || p.coord) && !v};
+  return {venda, coord, ger, total: venda + coord + ger, parte: parteNossa(c), minha, pct: p.comissao || 0, semPct: minha && !p.comissao, semValor: (minha || p.coord) && !v};
 }
 function sheetFechamentos(ym){
   ym = ym || ui.fechMes || today().slice(0, 7); ui.fechMes = ym;
@@ -1568,7 +1572,7 @@ function sheetFechamentos(ym){
           ${nPorMes[i] ? `<text x="${x + bw / 2}" y="${base - h - 5}" text-anchor="middle" style="font-size:10px">${nPorMes[i]}</text>` : ''}<text x="${x + bw / 2}" y="${H - 14}" text-anchor="middle" style="${sel ? 'fill:var(--fg);font-weight:700' : ''}">${MES[+m.slice(5) - 1].slice(0, 1).toUpperCase()}</text>${m.slice(5) === '01' || i === 0 ? `<text x="${x + bw / 2}" y="${H - 1}" text-anchor="middle" style="font-size:9px">${m.slice(2, 4)}</text>` : ''}</g>`; }).join('')}
     </svg><div class="small muted">Número acima da barra: vendas no mês. Toque numa barra para ver o mês.</div></div>
     ${doMes.length ? `<div class="card"><h2>Por corretor</h2>${barras(porCor)}</div><div class="card"><h2>Por produto</h2>${barras(porProd)}</div>
-    <div class="card"><h2>Vendas do mês · ${doMes.length}</h2><div class="list">${doMes.map((c, i) => `<button type="button" class="row rowbtn" data-act="abrirCliente" data-id="${c.id}"><span class="dot" style="background:${P(c.produtoId).cor};width:10px;height:10px"></span><span class="grow" style="min-width:0"><span class="t" style="display:block">${esc(c.nome)}</span><span class="s">${ddmm(dataVenda(c))} · ${esc(P(c.produtoId).nome)}${c.unidade ? ' · ' + esc(c.unidade) : ' · <span class="down">unidade não informada</span>'} · ${esc(c._recebido ? (c.corretorNome || 'Parceiro') : B(c.corretorId).nome)}</span></span><span style="text-align:right"><b class="num" style="display:block">${c.valor ? brlCurto(+c.valor) : '<span class="small muted">sem valor</span>'}</b>${(x => (x.venda ? `<span class="small up num" style="display:block">40% de ${String(x.pct).replace(".", ",")}% · ${brlC(x.venda)}</span>` : '') + (x.coord ? `<span class="small up num" style="display:block">coord. 0,2% · ${brlC(x.coord)}</span>` : '') + (x.ger ? `<span class="small up num" style="display:block">gerência 0,5% · ${brlC(x.ger)}</span>` : '') + (x.semPct ? '<span class="small down" style="display:block">sem % no produto</span>' : '') + (!x.total && !x.semPct && c.valor ? '<span class="small muted" style="display:block">sem comissão para você</span>' : ''))(coms[i])}</span></button>`).join('')}</div></div>`
+    <div class="card"><h2>Vendas do mês · ${doMes.length}</h2><div class="list">${doMes.map((c, i) => `<button type="button" class="row rowbtn" data-act="abrirCliente" data-id="${c.id}"><span class="dot" style="background:${P(c.produtoId).cor};width:10px;height:10px"></span><span class="grow" style="min-width:0"><span class="t" style="display:block">${esc(c.nome)}</span><span class="s">${ddmm(dataVenda(c))} · ${esc(P(c.produtoId).nome)}${c.unidade ? ' · ' + esc(c.unidade) : ' · <span class="down">unidade não informada</span>'} · ${esc(c._recebido ? (c.corretorNome || 'Parceiro') : B(c.corretorId).nome)}${parteNossa(c) < 1 ? `<span style="display:block;color:var(--warn)">÷ dividida com ${esc(c.parceria)} · nossa parte ${pctBR(c.parceriaPct)}%</span>` : ''}</span></span><span style="text-align:right"><b class="num" style="display:block">${c.valor ? brlCurto(+c.valor) : '<span class="small muted">sem valor</span>'}</b>${(x => (x.venda ? `<span class="small up num" style="display:block">40% de ${String(x.pct).replace(".", ",")}% · ${brlC(x.venda)}</span>` : '') + (x.coord ? `<span class="small up num" style="display:block">coord. 0,2% · ${brlC(x.coord)}</span>` : '') + (x.ger ? `<span class="small up num" style="display:block">gerência 0,5% · ${brlC(x.ger)}</span>` : '') + (x.semPct ? '<span class="small down" style="display:block">sem % no produto</span>' : '') + (!x.total && !x.semPct && c.valor ? '<span class="small muted" style="display:block">sem comissão para você</span>' : ''))(coms[i])}</span></button>`).join('')}</div></div>`
       : `<div class="card">${empty('chart', 'Nenhuma venda em ' + nomeMes(ym), 'Quando um cliente vai para a etapa Venda, ele entra no fechamento do mês da data da venda.')}</div>`}
     ${equipe && gMes.length ? `<div class="card"><h2>Vendas da equipe · ${gMes.length}</h2><div class="list">${gMes.map(({c, m}) => `<button type="button" class="row rowbtn" data-act="eqCliente" data-u="${esc(m.uid)}" data-id="${esc(c.id)}"><span class="grow" style="min-width:0"><span class="t" style="display:block">${esc(c.nome)}</span><span class="s">${ddmm(dataVenda(c))} · ${esc(prodEq(m, c))}${c.unidade ? ' · ' + esc(c.unidade) : ''} · ${esc(corEq(m, c))}</span></span><span style="text-align:right"><b class="num" style="display:block">${c.valor ? brlCurto(+c.valor) : '<span class="small muted">sem valor</span>'}</b>${c.valor ? `<span class="small up num">gerência ${brlC(+c.valor * PCT_GER)}</span>` : ''}</span></button>`).join('')}</div></div>` : ''}
     <div class="card"><h2>Total de ${ano}</h2>
@@ -1645,7 +1649,7 @@ function clienteCard(c){
     <div class="top"><div class="grow" style="min-width:0;text-align:left"><div class="nm">${esc(c.nome)}</div>
       <div class="meta small muted" style="margin-top:4px"><i class="dot" style="background:${p.cor}"></i>${esc(p.nome)}<span>·</span>${esc(B(c.corretorId).nome)}${c.gerente ? `<span>·</span>ger. ${esc(c.gerente)}` : ''}</div></div>
       <span class="when ${w.cls}">${esc(w.txt)}</span></div>
-    <div class="meta"><span class="pill ${pillCls}">${esc(c.etapa)}${c.etapa === 'Venda' && c.unidade ? ' · ' + esc(c.unidade) : ''}</span><span class="pill"><span class="temp-${esc(c.temp)}">●</span>${esc(c.temp)}</span>${!c.gerente && c.etapa !== 'Perdido' ? '<span class="pill" style="color:var(--warn);background:color-mix(in srgb, var(--warn) 16%, transparent)">⚠︎ Sem gerente</span>' : ''}${c.valor ? `<span class="pill num">${brlCurto(+c.valor)}</span>` : ''}${c._recebido ? `<span class="pill blue">${ic('users2','s')}de ${esc(((people[c._dono] || {}).nome || 'parceiro').split(' ')[0])}</span>` : c.shareId ? `<span class="pill blue">${ic('users2','s')}compartilhado</span>` : ''}</div>
+    <div class="meta"><span class="pill ${pillCls}">${esc(c.etapa)}${c.etapa === 'Venda' && c.unidade ? ' · ' + esc(c.unidade) : ''}</span>${parteNossa(c) < 1 ? `<span class="pill" style="color:var(--warn)">÷ ${esc(c.parceria)} · ${pctBR(c.parceriaPct)}%</span>` : ''}<span class="pill"><span class="temp-${esc(c.temp)}">●</span>${esc(c.temp)}</span>${!c.gerente && c.etapa !== 'Perdido' ? '<span class="pill" style="color:var(--warn);background:color-mix(in srgb, var(--warn) 16%, transparent)">⚠︎ Sem gerente</span>' : ''}${c.valor ? `<span class="pill num">${brlCurto(+c.valor)}</span>` : ''}${c._recebido ? `<span class="pill blue">${ic('users2','s')}de ${esc(((people[c._dono] || {}).nome || 'parceiro').split(' ')[0])}</span>` : c.shareId ? `<span class="pill blue">${ic('users2','s')}compartilhado</span>` : ''}</div>
     ${idx >= 0 && idx <= VI ? `<div class="hbar"><i style="transform:scaleX(0);${c.etapa === 'Venda' ? 'background:var(--ok)' : ''}" data-bar="${(idx + 1) / (VI + 1)}" data-k="cb${c.id}"></i></div>` : ''}
   </button>`;
 }
@@ -2033,7 +2037,10 @@ function sheetCliente(c){
     <div class="f2"><div class="field"><label for="cEtapa">Etapa do funil</label><select class="inp" id="cEtapa">${ETAPAS.map(e => opt(e, e, c.etapa)).join('')}</select></div>
       <div class="field"><label for="cTemp">Temperatura</label><select class="inp" id="cTemp">${TEMPS.map(e => opt(e, e, c.temp)).join('')}</select></div></div>
     <div class="field" id="cVendaBox" ${c.etapa === 'Venda' ? '' : 'hidden'}><label for="cVenda">Data da venda</label><input class="inp" id="cVenda" type="date" value="${esc(c.etapa === 'Venda' ? (c.vendaEm || dataVenda(c) || today()) : today())}" max="${today()}">
-      <label for="cUnid" style="margin-top:6px">Unidade vendida</label><input class="inp" id="cUnid" value="${esc(c.unidade || '')}" placeholder="Ex.: Torre 2, apto 154 · Casa 37 · Lote 12, quadra B" autocomplete="off"></div>
+      <label for="cUnid" style="margin-top:6px">Unidade vendida</label><input class="inp" id="cUnid" value="${esc(c.unidade || '')}" placeholder="Ex.: Torre 2, apto 154 · Casa 37 · Lote 12, quadra B" autocomplete="off">
+      <div class="switch" style="margin-top:8px"><div><b>Venda dividida com outra imobiliária</b><div class="small muted">A comissão é calculada só sobre a nossa parte</div></div><button type="button" class="sw${c.parceria ? ' on' : ''}" id="cDiv" data-act="sw" role="switch" aria-checked="${!!c.parceria}"></button></div>
+      <div class="f2" id="cDivBox" ${c.parceria ? '' : 'hidden'}><div class="field"><label for="cDivNome">Imobiliária parceira</label><input class="inp" id="cDivNome" value="${esc(c.parceria || '')}" placeholder="Nome da imobiliária" autocomplete="off"></div>
+        <div class="field"><label for="cDivPct">Nossa parte (%)</label><input class="inp num" id="cDivPct" inputmode="decimal" value="${pctBR(c.parceriaPct || 50)}" placeholder="50" autocomplete="off"></div></div></div>
     <div class="field"><label for="cValor">Valor do negócio (R$)</label><input class="inp num" id="cValor" inputmode="decimal" value="${c.valor ? fmt(c.valor) : ''}" placeholder="Ex.: 350.000" autocomplete="off"></div>
     <div class="field"><label for="cLem">Lembrete de retorno</label><input class="inp" id="cLem" type="datetime-local" value="${esc(c.lembrete || '')}"></div>
     <div class="switch"><div><b>Lembrete na Google Agenda</b><div class="small muted">Cria um evento de 15 min no horário do retorno</div></div>${(on => `<button type="button" class="sw${on ? ' on' : ''}" id="cCal" data-act="sw" role="switch" aria-checked="${on}"></button>`)(c.id ? !!c.calEventId : lembreteAuto())}</div>
@@ -2098,11 +2105,15 @@ async function saveCliente(form){
   if (c._recebido) c.corretorNome = corNome;
   else { cor = corNome ? S.corretores.find(b => normNome(b.nome) === normNome(corNome)) : S.corretores.find(b => b.id === 'eu');
     if (!cor) { cor = {id: uid(), nome: corNome}; S.corretores.push(cor); save('corretores'); } }
+  const divOn = val('cEtapa') === 'Venda' && $('#cDiv') && $('#cDiv').classList.contains('on'), divNome = val('cDivNome'), divPct = parseFloat(String(val('cDivPct')).replace('%', '').replace(',', '.'));
+  if (divOn && !divNome) { const d = $('#cDivNome'); if (d) d.focus(); return toast('Com qual imobiliária a venda foi dividida?', true); }
+  if (divOn && !(divPct > 0 && divPct < 100)) { const d = $('#cDivPct'); if (d) d.focus(); return toast('Nossa parte: digite um percentual entre 1 e 99.', true); }
   if (val('cGer')) c.gerente = val('cGer'); else delete c.gerente;
   Object.assign(c, {nome: val('cNome'), fone: val('cFone'), produtoId: val('cProd'), corretorId: cor.id, temp: val('cTemp'), lembrete: val('cLem'), notas: val('cNotas'), valor: parseBRL(val('cValor'))});
   if (etapaAnt) mudarEtapa(c, val('cEtapa')); else c.etapa = val('cEtapa');
   marcarVenda(c); if (c.etapa === 'Venda' && val('cVenda')) c.vendaEm = val('cVenda');
   if (c.etapa === 'Venda') c.unidade = val('cUnid');
+  if (c.etapa === 'Venda' && divOn) { c.parceria = divNome; c.parceriaPct = divPct; } else { delete c.parceria; delete c.parceriaPct; }
   if (novo) S.clientes.push(c);
   const wantCal = $('#cCal').classList.contains('on');
   const vf = $('#vForm'), querVisita = vf && !vf.hidden;
@@ -2598,7 +2609,7 @@ const ACT = {
     $('#shPeople').innerHTML = others.length ? others.map(([u, p]) => `<button type="button" class="chip${sel.has(u) ? ' on' : ''}" data-act="pickPerson" data-v="${u}">${esc(p.nome || p.email)}</button>`).join('')
       : '<span class="small muted">Ninguém mais entrou no Foco ainda. Mande o link do app para o corretor; depois que ele entrar com o Google, aparece aqui.</span>';
   },
-  sw: el => { el.classList.toggle('on'); el.setAttribute('aria-checked', el.classList.contains('on')); },
+  sw: el => { el.classList.toggle('on'); el.setAttribute('aria-checked', el.classList.contains('on')); if (el.id === 'cDiv') { const b = $('#cDivBox'); if (b) b.hidden = !el.classList.contains('on'); } },
   tgl: el => el.classList.toggle('on'),
   pickPerson: el => el.classList.toggle('on'),
   pickCor: el => { $('#sCor').querySelectorAll('button').forEach(b => { b.classList.remove('on'); b.style.outline = 'none'; }); el.classList.add('on'); el.style.outline = '3px solid var(--fg)'; },
